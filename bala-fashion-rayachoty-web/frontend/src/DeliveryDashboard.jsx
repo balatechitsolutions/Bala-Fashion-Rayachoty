@@ -332,24 +332,48 @@ export function DeliveryDashboard({ session, notify, onSignOut, onOrderDetails }
     } finally { setBusyOrder('') }
   }
 
+  const codPendingTotal = orders
+    .filter(order => order.status === 'out_for_delivery' && String(order.payment_method || 'cod').toLowerCase() === 'cod' && order.payment_status !== 'paid')
+    .reduce((sum, order) => sum + Number(order.total || 0), 0)
+
   return <div className="drawer-body seller-dashboard">
     <div className="seller-dashboard-head">
-      <div><b><FiTruck size={17}/> Delivery dashboard</b><small>Only orders assigned to your account are shown.</small></div>
+      <div>
+        <div style={{display:'flex', alignItems:'center', gap:'8px'}}>
+          <b><FiTruck size={19}/> Delivery Staff Dashboard</b>
+          {availabilityStatus === 'available' ? (
+            <span className="delivery-online-badge"><span className="delivery-online-pulse"/> Available</span>
+          ) : (
+            <span className="seller-status suspended">Offline</span>
+          )}
+        </div>
+        <small>Assigned Rayachoty local delivery orders · Live location routing</small>
+      </div>
       <div className="seller-dashboard-head-actions">
-        <span className={'seller-status '+(availabilityStatus==='available'?'approved':'suspended')}>{availabilityStatus==='available'?'Online':'Offline'}</span>
-        <button className={availabilityStatus==='available'?'secondary':'primary'} onClick={toggleAvailability} disabled={availabilityBusy}>{availabilityBusy?'Saving…':availabilityStatus==='available'?'Go offline':'Go online'}</button>
-        <button className="secondary" onClick={loadOrders} disabled={loading}><FiRefreshCw size={14}/> Refresh</button>
+        <button className={availabilityStatus==='available'?'secondary':'primary'} onClick={toggleAvailability} disabled={availabilityBusy}>
+          {availabilityBusy ? 'Updating…' : availabilityStatus==='available' ? 'Go Offline' : 'Go Online (Accept Orders)'}
+        </button>
+        <button className="secondary" onClick={loadOrders} disabled={loading} title="Refresh deliveries"><FiRefreshCw size={14}/> Refresh</button>
         <button className="secondary" onClick={onSignOut}>Sign out</button>
       </div>
     </div>
-    <label className="order-search-field delivery-order-search"><FiSearch size={16}/><input aria-label="Search assigned orders by order number" placeholder="Search by order number (e.g. BFR-409E371050)" value={orderSearch} onChange={event=>setOrderSearch(event.target.value)}/>{orderSearch && <button type="button" className="secondary" aria-label="Clear order search" onClick={()=>setOrderSearch("")}>Clear</button>}</label>
+    <label className="order-search-field delivery-order-search">
+      <FiSearch size={16}/>
+      <input aria-label="Search assigned orders by order number" placeholder="Search order number or vendor…" value={orderSearch} onChange={event=>setOrderSearch(event.target.value)}/>
+      {orderSearch && <button type="button" className="secondary" aria-label="Clear order search" onClick={()=>setOrderSearch("")}>Clear</button>}
+    </label>
     <div className="seller-stat-grid">
-      <div><b>{orders.length}</b><small>Assigned orders</small></div>
-      <div><b>{orders.filter(order => order.status === 'out_for_delivery').length}</b><small>On the way</small></div>
+      <div><b>{orders.length}</b><small>Total assigned</small></div>
+      <div><b>{orders.filter(order => order.status === 'out_for_delivery').length}</b><small>Out for delivery</small></div>
       <div><b>{orders.filter(order => order.status === 'delivered').length}</b><small>Delivered</small></div>
+      <div><b>{money(codPendingTotal)}</b><small>Pending COD</small></div>
     </div>
     {error && <div className="warning">{error}<button className="secondary" onClick={loadOrders}>Retry</button></div>}
-    {loading ? <p>Loading assigned deliveries…</p> : !orders.length ? <div className="empty"><FiPackage size={28}/><h3>No assigned deliveries</h3><p>Ask the administrator to assign an order to your account.</p></div> :
+    {loading ? (
+      <div className="seller-empty"><FiRefreshCw className="spin" size={20}/><p>Loading assigned deliveries…</p></div>
+    ) : !orders.length ? (
+      <div className="empty"><FiPackage size={28}/><h3>No assigned deliveries</h3><p>New assignments from admin or vendors will appear here automatically.</p></div>
+    ) :
       orders.filter(order=>[order.order_number,order.status,order.vendor_name].some(value=>String(value||'').toLowerCase().includes(orderSearch.trim().toLowerCase()))).map(order => {
         const address = normalizeOrderAddress(order.address_snapshot)
         const canConfirm = order.status === 'placed'

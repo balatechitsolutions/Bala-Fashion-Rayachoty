@@ -3,6 +3,38 @@ import { supabase } from './supabase'
 const BASE = (import.meta.env.VITE_API_BASE_URL || 'https://bala-fashion-api.onrender.com/api').replace(/\/$/, '')
 const REQUEST_TIMEOUT_MS = 20000
 
+// In-memory cache for GET requests with expiration
+const apiCache = new Map()
+// In-flight request deduplication map
+const inFlightRequests = new Map()
+
+/**
+ * Optimizes Cloudinary image URLs with automatic format, compression, and width bounds.
+ */
+export function optimizeImageUrl(url, { width = 600, quality = 'auto', format = 'auto' } = {}) {
+  if (!url || typeof url !== 'string') return url
+  // If it's a Cloudinary URL, inject transformations
+  if (url.includes('res.cloudinary.com') && url.includes('/upload/')) {
+    const parts = url.split('/upload/')
+    const transformations = [`f_${format}`, `q_${quality}`]
+    if (width) transformations.push(`w_${width}`, 'c_limit')
+    return `${parts[0]}/upload/${transformations.join(',')}/${parts[1]}`
+  }
+  return url
+}
+
+export function clearApiCache(pattern) {
+  if (!pattern) {
+    apiCache.clear()
+    return
+  }
+  for (const key of apiCache.keys()) {
+    if (key.includes(pattern)) {
+      apiCache.delete(key)
+    }
+  }
+}
+
 async function currentAccessToken(fallback) {
   if (!supabase || !fallback) return fallback
   const { data } = await supabase.auth.getSession()
@@ -21,7 +53,6 @@ async function request(path, options, token, retried = false) {
   if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json')
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  // Avoid indefinite spinners when Render is waking up or a backend/database query stalls.
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   const externalSignal = options.signal
@@ -63,7 +94,54 @@ async function request(path, options, token, retried = false) {
   return data
 }
 
-export async function api(path, { token, ...options } = {}) {
+/**
+ * Universal API helper with caching and request deduplication.
+ */
+export async function api(path, { token, noCache = false, forceRefresh = false, cacheTtl = 25000, ...options } = {}) {
+  const method = (options.method || 'GET').toUpperCase()
   const accessToken = await currentAccessToken(token)
-  return request(path, options, accessToken)
+
+  // Invalidate relevant cache on mutating actions
+  if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method)) {
+    if (path.includes('/orders')) clearApiCache('/orders')
+    if (path.includes('/products')) clearApiCache('/products')
+    if (path.includes('/categories')) clearApiCache('/categories')
+    if (path.includes('/vendors')) clearApiCache('/vendors')
+    if (path.includes('/delivery')) clearApiCache('/delivery')
+    if (path.includes('/seller')) clearApiCache('/seller')
+    return request(path, options, accessToken)
+  }
+
+  // Handle caching and deduplication for GET requests
+  const cacheKey = `${method}:${path}:${accessToken ? accessToken.slice(-16) : 'anon'}`
+
+  if (!noCache && !forceRefresh) {
+    const cached = apiCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data
+    }
+  }
+
+  // Deduplicate identical in-flight requests
+  if (inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey)
+  }
+
+  const promise = (async () => {
+    try {
+      const data = await request(path, options, accessToken)
+      if (!noCache && cacheTtl > 0) {
+        apiCache.set(cacheKey, {
+          data,
+          expiresAt: Date.now() + cacheTtl,
+        })
+      }
+      return data
+    } finally {
+      inFlightRequests.delete(cacheKey)
+    }
+  })()
+
+  inFlightRequests.set(cacheKey, promise)
+  return promise
 }
