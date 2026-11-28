@@ -16,9 +16,10 @@ if not SECRET_KEY:
             "Configure a unique, high-entropy secret in the deployment environment."
         )
 
-ALLOWED_HOSTS = [v.strip() for v in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if v.strip()]
-CORS_ALLOWED_ORIGINS = [v.strip() for v in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173").split(",") if v.strip()]
-CSRF_TRUSTED_ORIGINS = [v.strip() for v in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if v.strip()]
+ALLOWED_HOSTS = [v.strip() for v in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,bala-fashion-api.onrender.com").split(",") if v.strip()]
+DEFAULT_CORS = "http://localhost:5173,https://bala-fashion-rayachoty-omega.vercel.app,https://fashion.balatech.tech"
+CORS_ALLOWED_ORIGINS = list({v.strip() for v in f"{DEFAULT_CORS},{os.getenv('CORS_ALLOWED_ORIGINS', '')}".split(",") if v.strip()})
+CSRF_TRUSTED_ORIGINS = list({v.strip() for v in f"https://bala-fashion-rayachoty-omega.vercel.app,https://fashion.balatech.tech,{os.getenv('CSRF_TRUSTED_ORIGINS', '')}".split(",") if v.strip()})
 INSTALLED_APPS = ["django.contrib.admin","django.contrib.auth","django.contrib.contenttypes","django.contrib.sessions","django.contrib.messages","django.contrib.staticfiles","corsheaders","rest_framework","api"]
 MIDDLEWARE = ["django.middleware.security.SecurityMiddleware","whitenoise.middleware.WhiteNoiseMiddleware","corsheaders.middleware.CorsMiddleware","django.contrib.sessions.middleware.SessionMiddleware","django.middleware.common.CommonMiddleware","django.middleware.csrf.CsrfViewMiddleware","django.contrib.auth.middleware.AuthenticationMiddleware","django.contrib.messages.middleware.MessageMiddleware","django.middleware.clickjacking.XFrameOptionsMiddleware"]
 ROOT_URLCONF = "config.urls"

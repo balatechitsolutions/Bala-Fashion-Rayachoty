@@ -873,6 +873,8 @@ def orders(request):
                 "longitude": customer_longitude,
             }
             vendor=None;subtotal=Decimal("0.00");verified=[];seen=set()
+            valid_pids = []
+            pid_quantities = []
             for raw in items:
                 pid=str(raw.get("product_id",""))
                 try:uuid.UUID(pid);qty=int(raw.get("quantity",0))
@@ -880,10 +882,22 @@ def orders(request):
                 if not 1<=qty<=20:return Response({"detail":"Each quantity must be between 1 and 20."},status=400)
                 if pid in seen:return Response({"detail":"Combine duplicate cart lines before checkout."},status=400)
                 seen.add(pid)
-                with connection.cursor() as c:
-                    c.execute("""select p.id,p.name,p.price,p.image_url,p.stock_quantity,p.sizes,p.colors,p.vendor_id,p.sku,p.size_prices from public.products p join public.vendors v on v.id=p.vendor_id where p.id=%s and p.is_active=true and v.status='approved' for update of p""",[pid])
-                    row=c.fetchone()
-                if not row:return Response({"detail":"A product is no longer available."},status=409)
+                valid_pids.append(pid)
+                pid_quantities.append((pid, qty, raw))
+
+            with connection.cursor() as c:
+                placeholders = ",".join(["%s"] * len(valid_pids))
+                c.execute(f"""select p.id,p.name,p.price,p.image_url,p.stock_quantity,p.sizes,p.colors,p.vendor_id,p.sku,p.size_prices
+                             from public.products p
+                             join public.vendors v on v.id=p.vendor_id
+                             where p.id in ({placeholders}) and p.is_active=true and v.status='approved'
+                             for update of p""", valid_pids)
+                product_rows = {str(row[0]): row for row in c.fetchall()}
+
+            for pid, qty, raw in pid_quantities:
+                row = product_rows.get(pid)
+                if not row:
+                    return Response({"detail":"A product is no longer available."},status=409)
                 prod_id,name,price,image,stock,sizes,colors,vendor_id,sku,size_prices=row
                 if stock<qty:return Response({"detail":f"Only {stock} left for {name}."},status=409)
                 if vendor is None:vendor=vendor_id
@@ -1247,6 +1261,7 @@ def seller_dashboard(request):
     search = request.query_params.get("search", "").strip()[:100]
     category = request.query_params.get("category", "").strip()[:80]
     order_search = request.query_params.get("order_search", "").strip()[:100]
+    section = request.query_params.get("section", "all").strip().lower()
     raw_limit = request.query_params.get("limit", "30")
     raw_offset = request.query_params.get("offset", "0")
     raw_order_offset = request.query_params.get("order_offset", "0")
@@ -1268,93 +1283,106 @@ def seller_dashboard(request):
                     "product_limit": limit, "product_offset": offset, "product_has_more": False,
                     "orders": [], "order_count": 0, "order_limit": limit, "order_offset": order_offset, "order_has_more": False,
                     "stats": {"products": 0, "active_products": 0, "low_stock": 0, "orders": 0}})
-            product_where = ["p.vendor_id = any(%s)", "v.status='approved'"]
-            product_params = [store_ids]
-            if search:
-                product_where.append("(p.name ilike %s or coalesce(v.name,'') ilike %s or coalesce(c.name,'') ilike %s or p.id::text ilike %s)")
-                product_params.extend([f"%{search}%"] * 4)
-            if category:
-                product_where.append("""p.category_id in (
-                    with recursive category_tree(id) as (
-                        select id from public.categories where slug=%s
-                        union all
-                        select child.id from public.categories child join category_tree parent on child.parent_id=parent.id
-                    ) select id from category_tree
-                )""")
-                product_params.append(category)
-            where_sql = " and ".join(product_where)
-            c.execute(f"""select count(*) as total,
-                count(*) filter (where p.is_active) as active_total,
-                count(*) filter (where coalesce(p.stock_quantity,0) <= 5) as low_stock_total
-                from public.products p left join public.categories c on c.id=p.category_id
-                join public.vendors v on v.id=p.vendor_id where {where_sql}""", product_params)
-            product_totals = _rows(c)[0]
-            product_count = int(product_totals["total"] or 0)
-            c.execute(f"""select p.id,p.name,p.slug,p.description,p.price,p.compare_at_price,
-                p.image_url,p.image_public_id,p.sizes,p.colors,p.stock_quantity,p.size_prices,
-                p.additional_description,p.category_id,p.vendor_id,p.is_active,p.created_at,
-                c.name as category_name,c.slug as category_slug,v.name as vendor_name,
-                coalesce((select json_agg(json_build_object(
-                    'id',pi.id,'image_url',pi.image_url,'image_public_id',pi.image_public_id,
-                    'alt_text',pi.alt_text,'sort_order',pi.sort_order
-                ) order by pi.sort_order,pi.created_at) from public.product_images pi
-                    where pi.product_id=p.id), '[]'::json) as extra_images
-                from public.products p left join public.categories c on c.id=p.category_id
-                join public.vendors v on v.id=p.vendor_id where {where_sql}
-                order by p.created_at desc,p.id desc limit %s offset %s""",
-                product_params + [limit + 1, offset])
-            managed_products = _rows(c)
-            product_has_more = len(managed_products) > limit
-            managed_products = managed_products[:limit]
-            order_where = ["o.vendor_id = any(%s)"]
-            order_params = [store_ids]
-            if order_search:
-                order_where.append("""(
-                    o.order_number::text ilike %s or o.status ilike %s
-                    or coalesce(o.payment_status,'') ilike %s
-                    or coalesce(o.payment_method,'') ilike %s
-                    or coalesce(o.vendor_name_snapshot,'') ilike %s
-                    or coalesce(cu.email,'') ilike %s
-                    or o.id::text ilike %s
-                )""")
-                order_params.extend([f"%{order_search}%"] * 7)
-            order_where_sql = " and ".join(order_where)
-            c.execute(f"""select count(*) as total
-                from public.orders o
-                left join auth.users cu on cu.id=o.customer_id
-                where {order_where_sql}""", order_params)
-            order_count = int(_rows(c)[0]["total"] or 0)
-            c.execute(
-                f"""select o.id,o.order_number,o.status,o.payment_status,o.total,o.created_at,
-                          o.assigned_delivery_boy_id,o.vendor_name_snapshot as vendor_name,o.vendor_address_snapshot as vendor_address,o.vendor_phone_snapshot as vendor_phone,o.payment_method,o.subtotal,o.delivery_fee,
-                          o.notes,
-                          case when %s in ('admin','vendor') then jsonb_build_object(
-                            'latitude',o.address_snapshot->>'latitude',
-                            'longitude',o.address_snapshot->>'longitude'
-                          ) else null end as delivery_coordinates,
-                          case when %s in ('admin','vendor') then (
-                            coalesce(o.address_snapshot, '{{}}'::jsonb)
-                          ) else null end as address_snapshot,
-                          cu.email as customer_email,
-                          dp.full_name as delivery_person_name,dp.phone as delivery_person_phone,
-                          coalesce(json_agg(json_build_object(
-                            'product_id',oi.product_id,'product_name',oi.product_name,
-                            'image_url',oi.image_url,'quantity',oi.quantity,'size',oi.size,
-                            'color',oi.color,'unit_price',oi.unit_price,'line_total',oi.line_total
-                          )) filter(where oi.id is not null),'[]'::json) as items
-                   from public.orders o
-                   join public.vendors v on v.id=o.vendor_id
-                   left join auth.users cu on cu.id=o.customer_id
-                   left join public.profiles dp on dp.id=o.assigned_delivery_boy_id
-                   left join public.order_items oi on oi.order_id=o.id
-                   where {order_where_sql}
-                   group by o.id,v.name,v.address,v.phone,cu.email,dp.full_name,dp.phone
-                   order by o.created_at desc,o.id desc limit %s offset %s""",
-                [prof["role"], prof["role"]] + order_params + [limit + 1, order_offset],
-            )
-            managed_orders = _rows(c)
-            order_has_more = len(managed_orders) > limit
-            managed_orders = managed_orders[:limit]
+
+            managed_products = []
+            product_count = 0
+            product_totals = {"active_total": 0, "low_stock_total": 0}
+            product_has_more = False
+
+            if section in ("all", "products"):
+                product_where = ["p.vendor_id = any(%s)", "v.status='approved'"]
+                product_params = [store_ids]
+                if search:
+                    product_where.append("(p.name ilike %s or coalesce(v.name,'') ilike %s or coalesce(c.name,'') ilike %s or p.id::text ilike %s)")
+                    product_params.extend([f"%{search}%"] * 4)
+                if category:
+                    product_where.append("""p.category_id in (
+                        with recursive category_tree(id) as (
+                            select id from public.categories where slug=%s
+                            union all
+                            select child.id from public.categories child join category_tree parent on child.parent_id=parent.id
+                        ) select id from category_tree
+                    )""")
+                    product_params.append(category)
+                where_sql = " and ".join(product_where)
+                c.execute(f"""select count(*) as total,
+                    count(*) filter (where p.is_active) as active_total,
+                    count(*) filter (where coalesce(p.stock_quantity,0) <= 5) as low_stock_total
+                    from public.products p left join public.categories c on c.id=p.category_id
+                    join public.vendors v on v.id=p.vendor_id where {where_sql}""", product_params)
+                product_totals = _rows(c)[0]
+                product_count = int(product_totals["total"] or 0)
+                c.execute(f"""select p.id,p.name,p.slug,p.description,p.price,p.compare_at_price,
+                    p.image_url,p.image_public_id,p.sizes,p.colors,p.stock_quantity,p.size_prices,
+                    p.additional_description,p.category_id,p.vendor_id,p.is_active,p.created_at,
+                    c.name as category_name,c.slug as category_slug,v.name as vendor_name,
+                    coalesce((select json_agg(json_build_object(
+                        'id',pi.id,'image_url',pi.image_url,'image_public_id',pi.image_public_id,
+                        'alt_text',pi.alt_text,'sort_order',pi.sort_order
+                    ) order by pi.sort_order,pi.created_at) from public.product_images pi
+                        where pi.product_id=p.id), '[]'::json) as extra_images
+                    from public.products p left join public.categories c on c.id=p.category_id
+                    join public.vendors v on v.id=p.vendor_id where {where_sql}
+                    order by p.created_at desc,p.id desc limit %s offset %s""",
+                    product_params + [limit + 1, offset])
+                managed_products = _rows(c)
+                product_has_more = len(managed_products) > limit
+                managed_products = managed_products[:limit]
+
+            managed_orders = []
+            order_count = 0
+            order_has_more = False
+
+            if section in ("all", "orders"):
+                order_where = ["o.vendor_id = any(%s)"]
+                order_params = [store_ids]
+                if order_search:
+                    order_where.append("""(
+                        o.order_number::text ilike %s or o.status ilike %s
+                        or coalesce(o.payment_status,'') ilike %s
+                        or coalesce(o.payment_method,'') ilike %s
+                        or coalesce(o.vendor_name_snapshot,'') ilike %s
+                        or coalesce(cu.email,'') ilike %s
+                        or o.id::text ilike %s
+                    )""")
+                    order_params.extend([f"%{order_search}%"] * 7)
+                order_where_sql = " and ".join(order_where)
+                c.execute(f"""select count(*) as total
+                    from public.orders o
+                    left join auth.users cu on cu.id=o.customer_id
+                    where {order_where_sql}""", order_params)
+                order_count = int(_rows(c)[0]["total"] or 0)
+                c.execute(
+                    f"""select o.id,o.order_number,o.status,o.payment_status,o.total,o.created_at,
+                              o.assigned_delivery_boy_id,o.vendor_name_snapshot as vendor_name,o.vendor_address_snapshot as vendor_address,o.vendor_phone_snapshot as vendor_phone,o.payment_method,o.subtotal,o.delivery_fee,
+                              o.notes,
+                              case when %s in ('admin','vendor') then jsonb_build_object(
+                                'latitude',o.address_snapshot->>'latitude',
+                                'longitude',o.address_snapshot->>'longitude'
+                              ) else null end as delivery_coordinates,
+                              case when %s in ('admin','vendor') then (
+                                coalesce(o.address_snapshot, '{{}}'::jsonb)
+                              ) else null end as address_snapshot,
+                              cu.email as customer_email,
+                              dp.full_name as delivery_person_name,dp.phone as delivery_person_phone,
+                              coalesce(json_agg(json_build_object(
+                                'product_id',oi.product_id,'product_name',oi.product_name,
+                                'image_url',oi.image_url,'quantity',oi.quantity,'size',oi.size,
+                                'color',oi.color,'unit_price',oi.unit_price,'line_total',oi.line_total
+                              )) filter(where oi.id is not null),'[]'::json) as items
+                       from public.orders o
+                       join public.vendors v on v.id=o.vendor_id
+                       left join auth.users cu on cu.id=o.customer_id
+                       left join public.profiles dp on dp.id=o.assigned_delivery_boy_id
+                       left join public.order_items oi on oi.order_id=o.id
+                       where {order_where_sql}
+                       group by o.id,v.name,v.address,v.phone,cu.email,dp.full_name,dp.phone
+                       order by o.created_at desc,o.id desc limit %s offset %s""",
+                    [prof["role"], prof["role"]] + order_params + [limit + 1, order_offset],
+                )
+                managed_orders = _rows(c)
+                order_has_more = len(managed_orders) > limit
+                managed_orders = managed_orders[:limit]
         return Response({
             "role": prof["role"], "stores": stores, "products": managed_products,
             "product_count": product_count, "product_limit": limit, "product_offset": offset,
